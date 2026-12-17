@@ -15,6 +15,9 @@
 6. **Consistent errors:** every failure returns `{ "error": { "message": "..." } }` with a suitable status code (400, 401, 402, 403, 404, 409).
 7. **Reviews are gated:** only a customer with a Delivered order for that product can review it, once.
 
+## Admin-editable content
+Banners, category photos and offer text, product details and site settings (logo, name, tagline, colours, contact details) live in the database and are edited from the admin dashboard, so no code change is needed to update the storefront. Filters (brand, colour, size, fabric, occasion) are built from product attributes through `/api/facets` and applied on the server with parameterised SQL.
+
 ## Known limitations
 - Online payment is simulated; there is no real gateway.
 - JWT is kept in browser `localStorage`, which is simple but exposed to XSS. An httpOnly cookie would be safer for production.
@@ -22,6 +25,8 @@
 - Product images are URLs or emoji; there is no file upload.
 - No automated tests yet; testing was manual.
 - Admin lists (orders, customers) are not paginated.
+- Sizes are filterable and shown, but are not chosen per cart line.
+- Images uploaded in the admin are stored in the database as compressed data URLs.
 
 ## Flows to be ready to explain
 - Login and role check: `/api/auth/login` returns a JWT; `auth` verifies it, `admin` checks the role.
