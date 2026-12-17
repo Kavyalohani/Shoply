@@ -3,7 +3,7 @@ const express=require('express'),cors=require('cors'),jwt=require('jsonwebtoken'
 require('pg').types.setTypeParser(1700,parseFloat); // NUMERIC -> JS number
 if(!process.env.JWT_SECRET||!process.env.DATABASE_URL){console.error('Set DATABASE_URL and JWT_SECRET in .env');process.exit(1)}
 const db=new Pool({connectionString:process.env.DATABASE_URL}),app=express();
-app.use(cors(),express.json({limit:'100kb'}),express.static(path.join(__dirname,'public')));
+app.use(cors(),express.json({limit:'3mb'}),express.static(path.join(__dirname,'public')));
 const STATUSES=['Placed','Confirmed','Processing','Shipped','Delivered','Cancelled'];
 class HttpError extends Error{constructor(s,m){super(m);this.status=s}}
 const bad=(m,s=400)=>{throw new HttpError(s,m)};
@@ -33,13 +33,15 @@ app.post('/api/addresses',auth,wrap(async(q,r)=>{addrOk(q.body);const b=q.body;r
 app.put('/api/addresses/:id',auth,wrap(async(q,r)=>{addrOk(q.body);const b=q.body,x=await db.query('UPDATE addresses SET label=$1,line1=$2,city=$3,zip=$4 WHERE id=$5 AND user_id=$6 RETURNING *',[b.label,b.line1,b.city,b.zip,q.params.id,q.user.id]);if(!x.rowCount)bad('Address not found.',404);r.json(x.rows[0])}));
 app.delete('/api/addresses/:id',auth,wrap(async(q,r)=>{await db.query('DELETE FROM addresses WHERE id=$1 AND user_id=$2',[q.params.id,q.user.id]);r.status(204).end()}));
 /* ---- catalogue ---- */
+const imgOk=x=>{x=String(x||'');if(x&&!/^(https?:\/\/|data:image\/)/.test(x))bad('Image must be a link or an uploaded picture.');if(x.length>800000)bad('That image is too large. Please choose a smaller one.');return x};
 app.get('/api/categories',wrap(async(q,r)=>r.json((await db.query('SELECT * FROM categories ORDER BY name')).rows)));
-app.get('/api/products',wrap(async(q,r)=>{const {q:s,category,min,max,sort}=q.query,page=Math.max(1,+q.query.page||1),limit=Math.min(48,+q.query.limit||12),w=[],v=[];
+app.get('/api/products',wrap(async(q,r)=>{const {q:s,category,min,max,sort,rating,disc,instock,brand,colour,size,material,occasion}=q.query,page=Math.max(1,+q.query.page||1),limit=Math.min(48,+q.query.limit||12),w=[],v=[];
 const add=(c,x)=>{v.push(x);w.push(c.replace('?','$'+v.length))};
 if(s){v.push('%'+s+'%');w.push(`(p.name ILIKE $${v.length} OR p.description ILIKE $${v.length} OR p.sku ILIKE $${v.length})`)}
-if(category)add('p.category_id=?',+category);if(min)add('COALESCE(p.discount_price,p.price)>=?',+min);if(max)add('COALESCE(p.discount_price,p.price)<=?',+max);
+if(category)add('p.category_id=?',+category);if(min)add('COALESCE(p.discount_price,p.price)>=?',+min);if(max)add('COALESCE(p.discount_price,p.price)<=?',+max);if(+rating)w.push(`COALESCE(r.avg,0)>=${+rating}`);if(+disc)w.push(`p.discount_price IS NOT NULL AND (1-p.discount_price/p.price)*100>=${+disc}`);if(instock)w.push('p.stock>0');
+const L=x=>String(x).split(',').filter(Boolean);if(brand)add('p.brand=ANY(?)',L(brand));if(colour)add('p.colour=ANY(?)',L(colour));if(material)add('p.material=ANY(?)',L(material));if(occasion)add('p.occasion=ANY(?)',L(occasion));if(size)add("string_to_array(p.sizes,',') && ?::text[]",L(size));
 const where=w.length?'WHERE '+w.join(' AND '):'',order=sort==='price_asc'?'COALESCE(p.discount_price,p.price) ASC':sort==='price_desc'?'COALESCE(p.discount_price,p.price) DESC':sort==='new'?'p.id DESC':sort==='rating'?'COALESCE(r.avg,0) DESC':'p.id';
-const total=+(await db.query(`SELECT count(*) FROM products p ${where}`,v)).rows[0].count;
+const total=+(await db.query(`SELECT count(*) FROM products p LEFT JOIN (SELECT product_id,round(avg(rating),1) avg FROM reviews GROUP BY product_id) r ON r.product_id=p.id ${where}`,v)).rows[0].count;
 const rows=(await db.query(`SELECT p.*,c.name AS category,COALESCE(r.avg,0) AS rating,COALESCE(r.n,0) AS rcount FROM products p JOIN categories c ON c.id=p.category_id LEFT JOIN (SELECT product_id,round(avg(rating),1) avg,count(*)::int n FROM reviews GROUP BY product_id) r ON r.product_id=p.id ${where} ORDER BY ${order} LIMIT ${limit} OFFSET ${(page-1)*limit}`,v)).rows;
 r.json({items:rows,page,pages:Math.max(1,Math.ceil(total/limit)),total})}));
 app.get('/api/products/:id',wrap(async(q,r)=>{const p=(await db.query('SELECT p.*,c.name AS category FROM products p JOIN categories c ON c.id=p.category_id WHERE p.id=$1',[q.params.id])).rows[0];if(!p)bad('Product not found.',404);
@@ -95,12 +97,19 @@ const A=[auth,admin];
 app.get('/api/admin/stats',A,wrap(async(q,r)=>{const n=async s=>+(await db.query(s)).rows[0].n;r.json({products:await n('SELECT count(*) n FROM products'),customers:await n("SELECT count(*) n FROM users WHERE role='customer'"),orders:await n('SELECT count(*) n FROM orders'),
 pending:await n("SELECT count(*) n FROM orders WHERE status IN('Placed','Confirmed','Processing')"),revenue:await n("SELECT COALESCE(sum(total),0) n FROM orders WHERE status<>'Cancelled'")})}));
 const prodOk=b=>{need(b,'name','sku','price','category_id');if(!(+b.price>0))bad('Price must be greater than 0.');if(b.discount_price&&+b.discount_price>=+b.price)bad('Discount price must be below price.');if(!(Math.floor(+b.stock)>=0))bad('Stock cannot be negative.')};
-const pv=b=>[b.sku,b.name,b.description||'',b.price,b.discount_price||null,Math.floor(+b.stock),b.image||'',b.category_id];
-app.post('/api/admin/products',A,wrap(async(q,r)=>{prodOk(q.body);r.status(201).json((await db.query('INSERT INTO products(sku,name,description,price,discount_price,stock,image,category_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',pv(q.body))).rows[0])}));
-app.put('/api/admin/products/:id',A,wrap(async(q,r)=>{prodOk(q.body);const x=await db.query('UPDATE products SET sku=$1,name=$2,description=$3,price=$4,discount_price=$5,stock=$6,image=$7,category_id=$8 WHERE id=$9 RETURNING *',[...pv(q.body),q.params.id]);if(!x.rowCount)bad('Product not found.',404);r.json(x.rows[0])}));
+const pv=b=>[b.sku,b.name,b.description||'',b.price,b.discount_price||null,Math.floor(+b.stock),b.image||'',b.category_id,b.brand||'',b.colour||'',b.sizes||'',b.material||'',b.occasion||''];
+app.post('/api/admin/products',A,wrap(async(q,r)=>{prodOk(q.body);r.status(201).json((await db.query('INSERT INTO products(sku,name,description,price,discount_price,stock,image,category_id,brand,colour,sizes,material,occasion) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *',pv(q.body))).rows[0])}));
+app.put('/api/admin/products/:id',A,wrap(async(q,r)=>{prodOk(q.body);const x=await db.query('UPDATE products SET sku=$1,name=$2,description=$3,price=$4,discount_price=$5,stock=$6,image=$7,category_id=$8,brand=$9,colour=$10,sizes=$11,material=$12,occasion=$13 WHERE id=$14 RETURNING *',[...pv(q.body),q.params.id]);if(!x.rowCount)bad('Product not found.',404);r.json(x.rows[0])}));
 app.delete('/api/admin/products/:id',A,wrap(async(q,r)=>{await db.query('DELETE FROM products WHERE id=$1',[q.params.id]);r.status(204).end()}));
-app.post('/api/admin/categories',A,wrap(async(q,r)=>{need(q.body,'name');r.status(201).json((await db.query('INSERT INTO categories(name) VALUES($1) RETURNING *',[q.body.name.trim()])).rows[0])}));
-app.put('/api/admin/categories/:id',A,wrap(async(q,r)=>{need(q.body,'name');r.json((await db.query('UPDATE categories SET name=$1 WHERE id=$2 RETURNING *',[q.body.name.trim(),q.params.id])).rows[0])}));
+app.post('/api/admin/categories',A,wrap(async(q,r)=>{need(q.body,'name');r.status(201).json((await db.query('INSERT INTO categories(name,image,offer) VALUES($1,$2,$3) RETURNING *',[q.body.name.trim(),imgOk(q.body.image),String(q.body.offer||'').slice(0,40)])).rows[0])}));
+app.put('/api/admin/categories/:id',A,wrap(async(q,r)=>{need(q.body,'name');r.json((await db.query('UPDATE categories SET name=$1,image=$2,offer=$3 WHERE id=$4 RETURNING *',[q.body.name.trim(),imgOk(q.body.image),String(q.body.offer||'').slice(0,40),q.params.id])).rows[0])}));
+const BN='SELECT b.*,c.name AS category FROM banners b LEFT JOIN categories c ON c.id=b.category_id';
+app.get('/api/banners',wrap(async(q,r)=>r.json((await db.query(BN+' WHERE b.active ORDER BY b.position,b.id')).rows)));
+app.get('/api/admin/banners',A,wrap(async(q,r)=>r.json((await db.query(BN+' ORDER BY b.position,b.id')).rows)));
+const bv=b=>{need(b,'title');return[b.kicker||'',b.title.trim(),b.subtitle||'',b.button_text||'Shop now',b.category_id||null,imgOk(b.image),b.color||'',+b.position||0,b.active!==false&&b.active!=='false']};
+app.post('/api/admin/banners',A,wrap(async(q,r)=>r.status(201).json((await db.query('INSERT INTO banners(kicker,title,subtitle,button_text,category_id,image,color,position,active) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *',bv(q.body))).rows[0])));
+app.put('/api/admin/banners/:id',A,wrap(async(q,r)=>{const x=await db.query('UPDATE banners SET kicker=$1,title=$2,subtitle=$3,button_text=$4,category_id=$5,image=$6,color=$7,position=$8,active=$9 WHERE id=$10 RETURNING *',[...bv(q.body),q.params.id]);if(!x.rowCount)bad('Banner not found.',404);r.json(x.rows[0])}));
+app.delete('/api/admin/banners/:id',A,wrap(async(q,r)=>{await db.query('DELETE FROM banners WHERE id=$1',[q.params.id]);r.status(204).end()}));
 app.delete('/api/admin/categories/:id',A,wrap(async(q,r)=>{await db.query('DELETE FROM categories WHERE id=$1',[q.params.id]);r.status(204).end()}));
 app.get('/api/admin/orders',A,wrap(async(q,r)=>r.json((await db.query("SELECT o.*,u.name AS customer FROM orders o JOIN users u ON u.id=o.user_id WHERE ($1='' OR o.order_no ILIKE '%'||$1||'%' OR u.name ILIKE '%'||$1||'%') ORDER BY o.id DESC",[q.query.search||''])).rows)));
 app.patch('/api/admin/orders/:id/status',A,wrap(async(q,r)=>{const s=q.body.status;if(!STATUSES.includes(s))bad('Invalid status.');if(s==='Cancelled'){await cancel(q.params.id,null);return r.json({ok:true})}
@@ -109,6 +118,14 @@ await db.query('INSERT INTO order_history(order_id,status) VALUES($1,$2)',[q.par
 app.get('/api/admin/customers',A,wrap(async(q,r)=>r.json((await db.query("SELECT u.id,u.name,u.email,u.phone,u.created_at,count(o.id)::int AS orders FROM users u LEFT JOIN orders o ON o.user_id=u.id WHERE u.role='customer' GROUP BY u.id ORDER BY u.id")).rows)));
 app.get('/api/admin/customers/:id/orders',A,wrap(async(q,r)=>r.json((await db.query('SELECT * FROM orders WHERE user_id=$1 ORDER BY id DESC',[q.params.id])).rows)));
 /* ---- errors: one consistent shape ---- */
+app.get('/api/facets',wrap(async(q,r)=>{const d=async c=>(await db.query(`SELECT DISTINCT ${c} AS v FROM products WHERE ${c}<>'' ORDER BY 1`)).rows.map(x=>x.v);
+r.json({brand:await d('brand'),colour:await d('colour'),material:await d('material'),occasion:await d('occasion'),size:(await db.query("SELECT DISTINCT unnest(string_to_array(sizes,',')) AS v FROM products WHERE sizes<>'' ORDER BY 1")).rows.map(x=>x.v)})}));
+// Site settings (logo, name, colours, contact) are editable by the admin
+const SKEYS=['site_name','tagline','logo','announce','primary','dark','footer_about','email','phone','address'];
+app.get('/api/settings',wrap(async(q,r)=>{const o={};(await db.query('SELECT key,value FROM settings')).rows.forEach(x=>o[x.key]=x.value);r.json(o)}));
+app.put('/api/admin/settings',A,wrap(async(q,r)=>{for(const k of SKEYS){if(q.body[k]===undefined)continue;let val=String(q.body[k]).slice(0,k==='logo'?800000:300);
+if((k==='primary'||k==='dark')&&!/^#[0-9a-f]{6}$/i.test(val))bad('Colours must look like #e0117a.');if(k==='logo'&&val&&!val.startsWith('/'))val=imgOk(val);
+await db.query('INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2',[k,val])}r.json({ok:true})}));
 app.use('/api',(q,r)=>r.status(404).json({error:{message:'Not found'}}));
 app.use((e,q,r,n)=>{const m={'23505':'That value already exists.','23503':'It is still referenced by other data.','23514':'A value is out of range.'};
 const s=e.status||(m[e.code]?409:500);if(s===500)console.error(e);r.status(s).json({error:{message:e.status?e.message:m[e.code]||'Something went wrong.'}})});
